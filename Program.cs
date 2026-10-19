@@ -1,15 +1,11 @@
-﻿// See https://aka.ms/new-console-template for more information
+// See https://aka.ms/new-console-template for more information
 using System.Text;
 using System.Text.Json;
-using Apache.Ignite.Core;
 using FirebaseAdmin;
 using FirebaseAdmin.Messaging;
 using Google.Apis.Auth.OAuth2;
 using MySql.Data.MySqlClient;
-using Apache.Ignite.Core.Binary;
 using Microsoft.Extensions.Configuration;
-using Apache.Ignite.Core.Client;
-using Apache.Ignite.Core.Events;
 using System.IO;
 
 var environmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"); // DOTNET_ENVIRONMENT
@@ -54,7 +50,7 @@ while (true)
             var queueList = new List<EventQueueRow>(50);
             await connection.OpenAsync();
             var mySqlCommand = new MySql.Data.MySqlClient.MySqlCommand();
-            mySqlCommand.CommandText = "SELECT event_id, trigger_source_username , additional_data , type , claimed  from events_queued where available_from <= CURRENT_TIMESTAMP order by event_id limit 50";
+            mySqlCommand.CommandText = "SELECT event_id, trigger_source_username , additional_data , type , claimed  from events_queued where claimed = 0 AND available_from <= CURRENT_TIMESTAMP order by event_id limit 50";
             mySqlCommand.Connection = connection;
             using var reader = mySqlCommand.ExecuteReader();
             try
@@ -82,8 +78,11 @@ while (true)
                 mySqlCommand2.Connection = connection;
                 mySqlCommand2.Parameters.AddWithValue("@event_id", eventRow.event_id);
                 if ((long?)await mySqlCommand2.ExecuteNonQueryAsync() != 1) continue;
+                try
+                {
                 eventRow.skipEvent = await EventUtil.CheckSkipEvent(connection, eventRow.trigger_source_username, eventRow.additional_data, eventRow.event_id, eventRow.type);
-                if (eventRow.skipEvent) continue;
+                if (!eventRow.skipEvent)
+                {
                 var targetUsername = eventRow.additional_data;
                 switch (eventRow.type)
                 {
@@ -132,11 +131,7 @@ while (true)
                         break;
                     case EventTriggerType.REMOVE_ARTICLE:
                         {
-                            using var igniteClient =  Ignition.StartClient(new IgniteClientConfiguration
-                            {
-                                Endpoints = new[] { settings.IgniteEndpoint }
-                            });
-                            await EventProcessor.HandleRemoveArticle(connection, igniteClient, eventRow.additional_data, eventRow.trigger_source_username, settings);
+                            await EventProcessor.HandleRemoveArticle(connection, eventRow.additional_data, eventRow.trigger_source_username, settings);
                         }
                         break;
                     case EventTriggerType.WRITE_MESSAGE:
@@ -148,11 +143,20 @@ while (true)
                         await EventProcessor.HandleNewMessageNotification(connection, targetUsername, eventRow);
                         break;
                 }
+                }
                 var mySqlCommandFinish = new MySql.Data.MySqlClient.MySqlCommand();
                 mySqlCommandFinish.CommandText = "DELETE FROM events_queued WHERE event_id=@event_id";
                 mySqlCommandFinish.Connection = connection;
                 mySqlCommandFinish.Parameters.AddWithValue("@event_id", eventRow.event_id);
                 await mySqlCommandFinish.ExecuteNonQueryAsync();
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("Event {0} failed: {1}", eventRow.event_id, ex.Message);
+                    using var retry = new MySqlCommand("UPDATE events_queued SET claimed = 0, available_from = UTC_TIMESTAMP() + INTERVAL 30 SECOND WHERE event_id = @id", connection);
+                    retry.Parameters.AddWithValue("@id", eventRow.event_id);
+                    await retry.ExecuteNonQueryAsync();
+                }
             }
             queueList.Clear();
 

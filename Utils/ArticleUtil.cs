@@ -3,13 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Apache.Ignite.Core;
-using Apache.Ignite.Core.Client;
-using Apache.Ignite.Core.Client.Cache;
 using MySql.Data.MySqlClient;
-using Apache.Ignite.Core.Cache.Query;
-using Apache.Ignite.Core.Cache.Configuration;
-using Apache.Ignite.Core.Cache.Expiry;
 
 public static class ArticleUtil
 {
@@ -93,7 +87,7 @@ private static ArticleClassificationResult ParseClassification(string raw)
     }
 
     public static async Task PublishToGorseAsync(
-         ICacheClient<string, StorySavedModel> igniteCache,
+
         ServerSettings serverSettings,
         HttpClient httpClient,
         StorySavedModel storyModel)
@@ -223,6 +217,14 @@ private static ArticleClassificationResult ParseClassification(string raw)
 
         var gorseJson = JsonSerializer.Serialize(itemModel);
 
+        // Persist classification in MySQL before publishing labels.
+        await SaveStoryTagsAsync(
+            serverSettings,
+            storyModel,
+            classification,
+            textLabels
+        );
+
         // 6. Send to Gorse
         httpClient.DefaultRequestHeaders.Clear();
 
@@ -237,18 +239,11 @@ private static ArticleClassificationResult ParseClassification(string raw)
             throw new Exception("Could not publish to Gorse: " + error);
         }
 
-        // 🔥 Reuse classification for DB
-        await SaveStoryTagsAsync(
-            igniteCache,
-            serverSettings,
-            storyModel,
-            classification,
-            textLabels
-        );
+
     }
 
     public static async Task SaveStoryTagsAsync(
-    ICacheClient<string, StorySavedModel> igniteCache,
+
     ServerSettings serverSettings,
     StorySavedModel story,
     ArticleClassificationResult? classification,
@@ -270,7 +265,6 @@ private static ArticleClassificationResult ParseClassification(string raw)
             tags.Add((Normalize(classification.Category), "meta"));
             //update/set article category
             story.Category = classification.Category;
-            await igniteCache.ReplaceAsync(story.SlugTitle, story);
         }
 
         // 3. User tags
@@ -296,12 +290,29 @@ private static ArticleClassificationResult ParseClassification(string raw)
             .Take(30)
             .ToList();
 
-        if (!finalTags.Any())
-            return;
-
-        using var conn = new MySql.Data.MySqlClient.MySqlConnection(serverSettings.MysqlConnectionStoryPop);
+        using var conn = new MySqlConnection(serverSettings.MysqlConnectionStoryPop);
         await conn.OpenAsync();
-        var cmd = conn.CreateCommand();
+        using var transaction = await conn.BeginTransactionAsync();
+        using var live = new MySqlCommand("SELECT slug_title FROM user_stories WHERE slug_title = @slug FOR UPDATE", conn, transaction);
+        live.Parameters.AddWithValue("@slug", story.SlugTitle);
+        if (await live.ExecuteScalarAsync() == null) throw new InvalidOperationException("Article was removed during classification.");
+        using var latest = new MySqlCommand("SELECT log_id FROM user_story_log WHERE slug_title = @slug ORDER BY log_id DESC LIMIT 1 FOR UPDATE", conn, transaction);
+        latest.Parameters.AddWithValue("@slug", story.SlugTitle);
+        if (Convert.ToInt64(await latest.ExecuteScalarAsync()) != story.StoredLogId)
+            throw new InvalidOperationException("Article changed during classification; retry with the current snapshot.");
+        if (!string.IsNullOrWhiteSpace(classification?.Category))
+        {
+            using var update = new MySqlCommand(@"UPDATE user_story_log SET story_compressed = COMPRESS(
+                JSON_SET(CAST(UNCOMPRESS(story_compressed) AS CHAR CHARACTER SET utf8mb4), '$.category', @category))
+                WHERE log_id = @id AND slug_title = @slug", conn, transaction);
+            update.Parameters.AddWithValue("@category", classification.Category);
+            update.Parameters.AddWithValue("@id", story.StoredLogId);
+            update.Parameters.AddWithValue("@slug", story.SlugTitle);
+            await update.ExecuteNonQueryAsync();
+        }
+        if (finalTags.Count == 0) { await transaction.CommitAsync(); return; }
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
 
         var values = new List<string>();
 
@@ -320,6 +331,7 @@ private static ArticleClassificationResult ParseClassification(string raw)
     ";
 
         await cmd.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
     }
 
     private static string Normalize(string input)
@@ -361,77 +373,21 @@ private static ArticleClassificationResult ParseClassification(string raw)
         return value;
     }
 
-    // ---------------------------------------------------------------------------
-    // Cache helpers
-    // ---------------------------------------------------------------------------
-
-    /// <summary>
-    /// Returns the storyarticle cache configured with a 14-day create/update expiry.
-    /// Access TTL is intentionally left null so reads do not reset the clock.
-    /// </summary>
-    public static ICacheClient<string, StorySavedModel> GetArticleCacheWithTtl(IIgniteClient client)
+    // Read only the authoritative snapshot of a live article. Missing/corrupt DB data
+    // is not silently converted into a successful event that would lose notifications.
+    public static async Task<StorySavedModel?> GetAsync(string slugTitle, MySqlConnection connection)
     {
-        return client.GetOrCreateCache<string, StorySavedModel>("storyarticle")
-        .WithExpiryPolicy(
-            new ExpiryPolicy(
-                create: TimeSpan.FromDays(14),
-                update: TimeSpan.FromDays(14),
-                access: null)
-        );
-    }
-
-    /// <summary>
-    /// Attempts a cache get; on miss, fetches the latest published snapshot from
-    /// user_story_log, deserialises it.  Returns null when the story cannot be found anywhere.
-    /// </summary>
-    public static async Task<StorySavedModel?> TryGetWithFallbackAsync(
-        ICacheClient<string, StorySavedModel> cache,
-        string slugTitle,
-        MySqlConnection connection)
-    {
-        var result = await cache.TryGetAsync(slugTitle);
-        if (result.Success)
-            return result.Value;
-
-        Console.WriteLine("Cache miss for '{0}' — querying user_story_log", slugTitle);
-
-        var cmd = new MySql.Data.MySqlClient.MySqlCommand(
-            "SELECT CAST(UNCOMPRESS(story_compressed) AS CHAR) FROM user_story_log " +
-            "WHERE slug_title = @slug " + 
-            "ORDER BY log_id DESC LIMIT 1",
-            connection);
-        cmd.Parameters.AddWithValue("@slug", slugTitle);
-
-        object? raw;
-        try { raw = await cmd.ExecuteScalarAsync(); }
-        catch (Exception ex)
-        {
-            Console.WriteLine("DB error fetching log row for '{0}': {1}", slugTitle, ex.Message);
-            return null;
-        }
-
-        if (raw == null || raw == DBNull.Value)
-        {
-            Console.WriteLine("No publish log row found for '{0}'", slugTitle);
-            return null;
-        }
-
-        StorySavedModel? story;
-        try
-        {
-            var json = raw is byte[] bytes
-                ? Encoding.UTF8.GetString(bytes)
-                : raw.ToString()!;
-            story = JsonSerializer.Deserialize<StorySavedModel>(json);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine("Deserialise failed for '{0}': {1}", slugTitle, ex.Message);
-            return null;
-        }
-
-        if (story == null) return null;
-
+        using var command = new MySqlCommand(@"SELECT l.log_id, CAST(UNCOMPRESS(l.story_compressed) AS CHAR CHARACTER SET utf8mb4)
+            FROM user_stories s LEFT JOIN user_story_log l ON l.log_id =
+                (SELECT log_id FROM user_story_log WHERE slug_title = s.slug_title ORDER BY log_id DESC LIMIT 1)
+            WHERE s.slug_title = @slug LIMIT 1", connection);
+        command.Parameters.AddWithValue("@slug", slugTitle);
+        using var reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync()) return null;
+        if (reader.IsDBNull(0) || reader.IsDBNull(1)) throw new InvalidDataException("Live article snapshot is missing or cannot be decompressed.");
+        var story = JsonSerializer.Deserialize<StorySavedModel>(reader.GetString(1))
+            ?? throw new InvalidDataException("Article snapshot is empty.");
+        story.StoredLogId = reader.GetInt64(0);
         return story;
     }
 }

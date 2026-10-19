@@ -1,6 +1,3 @@
-using Apache.Ignite.Core;
-using Apache.Ignite.Core.Binary;
-using Apache.Ignite.Core.Client;
 using MySql.Data.MySqlClient;
 
 public static class EventUtil
@@ -70,10 +67,6 @@ public static async Task TerminateAccount(ServerSettings settings, MySqlConnecti
 {
     try
     {
-        using (var client = Ignition.StartClient(new IgniteClientConfiguration
-        {
-            Endpoints = new[] { settings.IgniteEndpoint }
-        }))
         {
             var mySqlCommandDeleteLinks = new MySql.Data.MySqlClient.MySqlCommand();
             mySqlCommandDeleteLinks.CommandText = "DELETE FROM sent_links_users WHERE username = @username";
@@ -125,7 +118,7 @@ public static async Task TerminateAccount(ServerSettings settings, MySqlConnecti
                 // sendEmail: false — this is an account termination, not a single-article
                 // removal, so we skip the per-article "story removed" notice; the account
                 // termination notice below (type 6) already covers this.
-                await EventProcessor.HandleRemoveArticle(connection, client, toDelete, username, settings, sendEmail: false);
+                await EventProcessor.HandleRemoveArticle(connection, toDelete, username, settings, sendEmail: false);
             }
 
             var mySqlCommandStoryDelete = new MySql.Data.MySqlClient.MySqlCommand();
@@ -188,6 +181,7 @@ public static async Task TerminateAccount(ServerSettings settings, MySqlConnecti
     catch (Exception ex)
     {
         Console.WriteLine("Exception occured when deleting user {0}, exception: " + ex.Message, username);
+        throw;
     }
 
 }

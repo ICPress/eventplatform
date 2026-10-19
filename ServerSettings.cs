@@ -5,7 +5,6 @@ public class ServerSettings
 
     public string JWTSecret { get; set; } = "";
 
-    public string IgniteEndpoint { get; set; } = "";
     public string SpacyEndpoint { get; set; } = "";
 
     public string GorseAPIEndpoint { get; set; } = "";

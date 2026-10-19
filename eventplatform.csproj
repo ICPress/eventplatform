@@ -9,7 +9,6 @@
 
   <ItemGroup>
     <!-- Core dependencies -->
-    <PackageReference Include="Apache.Ignite" Version="2.17.0" />
     <PackageReference Include="FirebaseAdmin" Version="3.3.0" />
 
     <!-- Config (aligned with .NET 10) -->

@@ -1,8 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using Apache.Ignite.Core;
-using Apache.Ignite.Core.Binary;
-using Apache.Ignite.Core.Client;
 using MySql.Data.MySqlClient;
 
 public static class EventProcessor
@@ -122,11 +119,11 @@ public static class EventProcessor
                 }
                 if (author != null)
                 {
-                    using var client = Ignition.StartClient(ConfigUtil.GetIgniteConfiguration(settings));
+
                     using MySqlConnection connectionStory = new MySqlConnection(settings.MysqlConnectionStoryPop);
                     await connectionStory.OpenAsync();
-                    var articleCache = ArticleUtil.GetArticleCacheWithTtl(client);
-                    var article = await ArticleUtil.TryGetWithFallbackAsync(articleCache, slugTitle, connectionStory);
+
+                    var article = await ArticleUtil.GetAsync( slugTitle, connectionStory);
                     if (article != null)
                     {
                         string? articleTitle = (article.StoryTitle != null && article.StoryTitle != "") ? article.StoryTitle : article.EmptyTitle;
@@ -148,21 +145,21 @@ public static class EventProcessor
 
     public static async Task HandlePublishedArticle(MySqlConnection connection, EventQueueRow eventRow, ServerSettings settings)
     {
-        using var client = Ignition.StartClient(ConfigUtil.GetIgniteConfiguration(settings));
+
         using MySqlConnection connection2 = new MySqlConnection(settings.MysqlConnectionStoryPop);
         using var httpClient = new HttpClient();
         try
         {
             await connection2.OpenAsync();
-            var articleCache = ArticleUtil.GetArticleCacheWithTtl(client);
-            var article = await ArticleUtil.TryGetWithFallbackAsync(articleCache, eventRow.additional_data, connection2);
+
+            var article = await ArticleUtil.GetAsync( eventRow.additional_data, connection2);
             if (article == null)
             {
                 Console.WriteLine($"Did not find article with slug title {eventRow.additional_data} when processing published article");
                 return;
             }
             // Publish directly to Gorse — standard flow
-            await ArticleUtil.PublishToGorseAsync(articleCache, settings, httpClient, article);
+            await ArticleUtil.PublishToGorseAsync( settings, httpClient, article);
             await ArticleUtil.UpdateTagRanksAsync(connection2, article.Tags);
             var usersToNotify = new List<string>();
             var mySqlCommand9 = new MySql.Data.MySqlClient.MySqlCommand();
@@ -357,70 +354,28 @@ public static class EventProcessor
         }
     }
 
-    /// <summary>
-    /// Removes a single article: story log, Gorse item, Ignite cache entry, the user_stories
-    /// row, and records the slug in deleted_stories (so GetArticle can 410 it going forward).
-    ///
-    /// The Ignite client is passed in rather than created here — callers that need to remove
-    /// many articles in a loop (e.g. TerminateAccount) should open one client and reuse it.
-    ///
-    /// sendEmail controls whether the per-article "story removed" notice (mail_queue type 7)
-    /// is queued. Pass false for bulk/administrative removals (e.g. account termination) where
-    /// a separate, more appropriate notice is already sent by the caller.
-    ///
-    /// NOTE for callers: this used to take the full EventQueueRow. Only eventRow.additional_data
-    /// (the slug) and eventRow.trigger_source_username were ever used, so callers should now
-    /// pass those two fields directly, e.g.:
-    ///   EventProcessor.HandleRemoveArticle(connection, client, eventRow.additional_data, eventRow.trigger_source_username, settings)
-    /// </summary>
-    public static async Task HandleRemoveArticle(MySqlConnection connection, IIgniteClient client, string slugTitle, string triggerUsername, ServerSettings settings, bool sendEmail = true)
+    // External removal must succeed (or already be absent) before the atomic database removal.
+    public static async Task HandleRemoveArticle(MySqlConnection connection, string slugTitle, string triggerUsername, ServerSettings settings, bool sendEmail = true)
     {
         using var httpClient = new HttpClient();
-        try
+        using var response = await httpClient.DeleteAsync(settings.GorseAPIEndpoint + "item/" + Uri.EscapeDataString(slugTitle));
+        if (response.StatusCode != System.Net.HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
+        using var transaction = await connection.BeginTransactionAsync();
+        using var deleteStory = new MySqlCommand("DELETE FROM user_stories WHERE slug_title = @slug", connection, transaction);
+        deleteStory.Parameters.AddWithValue("@slug", slugTitle);
+        var removed = await deleteStory.ExecuteNonQueryAsync();
+        using var deleteLog = new MySqlCommand("DELETE FROM user_story_log WHERE slug_title = @slug", connection, transaction);
+        deleteLog.Parameters.AddWithValue("@slug", slugTitle);
+        await deleteLog.ExecuteNonQueryAsync();
+        await DeletedStoriesUtil.MarkSlugAsDeletedAsync(connection, slugTitle, transaction);
+        if (sendEmail && removed > 0)
         {
-            var mySqlCommandStoryLogDelete = new MySql.Data.MySqlClient.MySqlCommand();
-            mySqlCommandStoryLogDelete.CommandText = "DELETE FROM user_story_log WHERE slug_title = @slug_title";
-            mySqlCommandStoryLogDelete.Connection = connection;
-            mySqlCommandStoryLogDelete.Parameters.AddWithValue("@slug_title", slugTitle);
-            await mySqlCommandStoryLogDelete.ExecuteNonQueryAsync();
-
-            var deleteRespone = await httpClient.DeleteAsync(settings.GorseAPIEndpoint + "item/" + slugTitle);
-            if (!deleteRespone.IsSuccessStatusCode)
-            {
-                Console.WriteLine("Error occured when deleting post '{0}' in GORSE for user {1}, statusCode: {2}, response:" + deleteRespone.Content.ReadAsStringAsync().Result, slugTitle, triggerUsername, deleteRespone.StatusCode);
-                return;
-            }
-
-            try
-            {
-                var generalCache = ArticleUtil.GetArticleCacheWithTtl(client);
-                await generalCache.RemoveAsync(slugTitle);
-            } catch (Exception ex)
-            {
-                Console.WriteLine("Skipping delete in Ignite: "+ ex.Message);
-            }
-
-            var mySqlCommandStoryDelete = new MySql.Data.MySqlClient.MySqlCommand();
-            mySqlCommandStoryDelete.CommandText = "DELETE FROM user_stories WHERE slug_title = @slug_title";
-            mySqlCommandStoryDelete.Connection = connection;
-            mySqlCommandStoryDelete.Parameters.AddWithValue("@slug_title", slugTitle);
-            await mySqlCommandStoryDelete.ExecuteNonQueryAsync();
-
-            await DeletedStoriesUtil.MarkSlugAsDeletedAsync(connection, slugTitle);
-
-            if (sendEmail)
-            {
-                var mySqlEmailTerminationNotice = new MySql.Data.MySqlClient.MySqlCommand();
-                mySqlEmailTerminationNotice.CommandText = "insert into mail_queue (email,type,additional_data) SELECT email, 7 as type,username as additional_data FROM users where username = @username";
-                mySqlEmailTerminationNotice.Parameters.AddWithValue("@username", triggerUsername);
-                mySqlEmailTerminationNotice.Connection = connection;
-                await mySqlEmailTerminationNotice.ExecuteNonQueryAsync();
-            }
+            using var notice = new MySqlCommand(@"INSERT INTO mail_queue (email, type, additional_data)
+                SELECT email, 7, username FROM users WHERE username = @username", connection, transaction);
+            notice.Parameters.AddWithValue("@username", triggerUsername);
+            await notice.ExecuteNonQueryAsync();
         }
-        catch (Exception ex)
-        {
-            Console.WriteLine("Error occured when deleting articel:" + ex.Message, ex);
-        }
+        await transaction.CommitAsync();
     }
 
     public static async Task HandleWriteMessage(MySqlConnection connection, string targetUsername, EventQueueRow eventRow, ServerSettings settings)

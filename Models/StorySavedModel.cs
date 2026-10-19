@@ -3,6 +3,9 @@ using System.Collections.Generic;
 
 public class StorySavedModel  : IAuthorEntity
 {
+    [JsonIgnore]
+    public long StoredLogId { get; set; }
+
     [JsonPropertyName("stylingInfo")]
     public StylingInfoModel StylingInfo { get; set; } = new StylingInfoModel();
 
