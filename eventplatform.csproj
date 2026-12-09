@@ -8,9 +8,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="AngleSharp" Version="1.5.0" />
     <!-- Core dependencies -->
     <PackageReference Include="FirebaseAdmin" Version="3.3.0" />
 
+    <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" Version="10.0.0" />
     <!-- Config (aligned with .NET 10) -->
     <PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.0" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.0" />
@@ -41,4 +43,10 @@
     <None Update="storypop-eb86b-firebase-adminsdk-alr1h-734160e412.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+<ItemGroup>
+    <Compile Remove="valuationcore/**/*.cs" />
+    <Content Remove="valuationcore/**" />
+    <ProjectReference Include="../valuationcore/valuationcore.csproj" Condition="Exists('../valuationcore/valuationcore.csproj')" />
+    <ProjectReference Include="valuationcore/valuationcore.csproj" Condition="!Exists('../valuationcore/valuationcore.csproj') And Exists('valuationcore/valuationcore.csproj')" />
+  </ItemGroup>
 </Project>

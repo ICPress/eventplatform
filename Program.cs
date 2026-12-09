@@ -1,3 +1,5 @@
+using EventPlatform.CorporateActions;
+using EventPlatform.Valuation;
 // See https://aka.ms/new-console-template for more information
 using System.Text;
 using System.Text.Json;
@@ -12,6 +14,7 @@ var environmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT
 IConfiguration configuration = new ConfigurationBuilder()
         .AddJsonFile("appsettings.json", optional: false)
         .AddJsonFile($"appsettings.{environmentName}.json", true, true)
+        .AddEnvironmentVariables()
         .Build();
 
 ServerSettings? settings = configuration.GetRequiredSection("ServerSettings").Get<ServerSettings>();
@@ -20,6 +23,11 @@ if (settings == null)
     Console.WriteLine("Appsettings is not initialized!");
     return;
 }
+using var actionHttp=new HttpClient { Timeout=TimeSpan.FromSeconds(45) };
+actionHttp.DefaultRequestHeaders.UserAgent.ParseAdd("PlatformCorporateActions/4.0");
+var actionProcessor=new CorporateActionProcessor(actionHttp);
+var valuationProcessor=new ValuationProcessor();
+var currencyProcessor=new EcbCurrencyProcessor(actionHttp);
 
 // Configure the HTTP request pipeline.
 Console.WriteLine("Running environment:" + environmentName + ", gorse:" + settings.GorseAPIEndpoint);
@@ -49,6 +57,17 @@ while (true)
         {
             var queueList = new List<EventQueueRow>(50);
             await connection.OpenAsync();
+            // Corporate actions must precede every report valuation pass.
+            var actionsReady=true;
+            try { await actionProcessor.RunIfDueAsync(connection,args.Contains("--force-actions")); }
+            catch(Exception e) { actionsReady=false; Console.Error.WriteLine("Corporate action scan failed: "+e.Message); }
+            // Persist ECB reference rates before normalizing monetary filing observations.
+            try{await currencyProcessor.RunIfDueAsync(connection,args.Contains("--force-fx"));}
+            catch(Exception e){Console.Error.WriteLine("ECB rate refresh failed; using valid persisted rates where available: "+e.Message);}
+            var processed=actionsReady?await valuationProcessor.ProcessNewReportsAsync(connection):0;
+            Console.WriteLine($"Valuation pass: {processed} reports");
+            if(args.Contains("--once"))return;
+            if(args.Contains("--valuations-only")){await Task.Delay(TimeSpan.FromSeconds(15));continue;}
             var mySqlCommand = new MySql.Data.MySqlClient.MySqlCommand();
             mySqlCommand.CommandText = "SELECT event_id, trigger_source_username , additional_data , type , claimed  from events_queued where claimed = 0 AND available_from <= CURRENT_TIMESTAMP order by event_id limit 50";
             mySqlCommand.Connection = connection;
