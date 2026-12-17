@@ -46,7 +46,7 @@
 <ItemGroup>
     <Compile Remove="valuationcore/**/*.cs" />
     <Content Remove="valuationcore/**" />
-    <ProjectReference Include="../valuationcore/valuationcore.csproj" Condition="Exists('../valuationcore/valuationcore.csproj')" />
-    <ProjectReference Include="valuationcore/valuationcore.csproj" Condition="!Exists('../valuationcore/valuationcore.csproj') And Exists('valuationcore/valuationcore.csproj')" />
+    <ProjectReference Include="../valuationcore/valuationcore/valuationcore.csproj" Condition="Exists('../valuationcore/valuationcore/valuationcore.csproj')" />
+    <ProjectReference Include="valuationcore/valuationcore.csproj" Condition="!Exists('../valuationcore/valuationcore/valuationcore.csproj') And Exists('valuationcore/valuationcore.csproj')" />
   </ItemGroup>
 </Project>

@@ -13,13 +13,13 @@ public sealed class ValuationProcessor
         try
         {
             var repo=new FinancialRepository(c);var config=await repo.Configuration();
-            var definitions=new StringBuilder("matched-funding-and-sector-fades-v4.8.2|");
+            var definitions=new StringBuilder("single-main-peer-cohort-v4.9.0-r3|");
             void Add<T>(IEnumerable<T> rows){foreach(var row in rows)foreach(var p in typeof(T).GetProperties().OrderBy(p=>p.Name))definitions.Append(p.Name).Append('=').Append(Convert.ToString(p.GetValue(row),CultureInfo.InvariantCulture)).Append('\u001f');}
             definitions.Append(config.Treasury20y.ToString("R",CultureInfo.InvariantCulture)).Append('|').Append(config.RiskPremium.ToString("R",CultureInfo.InvariantCulture));
             definitions.Append(config.FxEnabled).Append(config.FxMaximumGapDays);
             Add(await SqlStore.Query<CurrencyConfiguration>(c,"SELECT currency_code,enabled FROM valuation_currency_config ORDER BY currency_code"));
             Add(await SqlStore.Query<ModelDefinition>(c,"SELECT * FROM valuation_model ORDER BY model_id"));Add(await SqlStore.Query<ModelAssignment>(c,"SELECT * FROM valuation_model_assignment ORDER BY assignment_id"));Add(await SqlStore.Query<MetricAlias>(c,"SELECT * FROM valuation_metric_alias ORDER BY field_key,source_kind,alias_key,unit_code"));Add(await SqlStore.Query<SecurityBasis>(c,"SELECT * FROM valuation_security_basis ORDER BY stock_ticker_id"));Add(await SqlStore.Query<ReportBasis>(c,"SELECT * FROM valuation_report_basis ORDER BY report_id"));
-            Add(await SqlStore.Query<PeerEdge>(c,"SELECT * FROM stock_ticker_peer ORDER BY stock_ticker_id,stock_ticker_id_peer_id"));Add(await SqlStore.Query<GroupMembership>(c,"SELECT * FROM stock_ticker_group_relation ORDER BY stock_ticker_id"));Add(await SqlStore.Query<PeerMembership>(c,"SELECT * FROM valuation_peer_group_member ORDER BY peer_group_id,stock_ticker_id"));
+            Add(await SqlStore.Query<PeerEdge>(c,"SELECT * FROM stock_ticker_peer ORDER BY stock_ticker_id,stock_ticker_id_peer_id"));Add(await SqlStore.Query<GroupMembership>(c,"SELECT * FROM stock_ticker_group_relation ORDER BY stock_ticker_id"));
             Add(await SqlStore.Query<SymbolModelAssignment>(c,"SELECT * FROM valuation_symbol_model_assignment ORDER BY country_code,ticker_symbol"));
             var fingerprint=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(definitions.ToString())));
             if(config.DefinitionFingerprint!=fingerprint)
@@ -65,9 +65,6 @@ public sealed class ValuationProcessor
                     }
                 }
                 var result=new ValuationEngine().Calculate(ticker,report,inputs,model,peerInputs,basis);result.Peers=links;result.PeerCalculations=peerResults;
-                // Materialise comparison-only replacements as of the selected report. These never
-                // enter peerInputs or ticker_valuation_peer, so formula/scenario cohorts stay intact.
-                await PrepareComparisonPeers(repo,ticker,report,model,config,basis,peerResults,result);
                 if(repo.InputIssues.TryGetValue(report.ReportId,out var inputIssues))result.Issues.AddRange(inputIssues);
                 var coverage=(await SqlStore.Query<ActionCoverage>(c,"SELECT * FROM stock_action_coverage WHERE stock_ticker_id=@id",null,("@id",ticker.StockTickerId))).FirstOrDefault();
                 if(coverage is null||!coverage.IsComplete||coverage.CheckedThrough.Date<basis.Date)
@@ -76,6 +73,9 @@ public sealed class ValuationProcessor
                     if(config.RequireCompleteActionHistory){result.Snapshot.BaseValue=null;result.Snapshot.UnitValue=null;result.Snapshot.MidpointValue=null;result.Snapshot.OverallStatus="Pending action history";}
                 }
                 if(!inputs.CurrentReportComplete){result.Snapshot.MidpointValue=null;result.Snapshot.OverallStatus="Data incomplete";result.Issues.Add(new(){ReportId=report.ReportId,IssueKey="incomplete_report",Description="The selected report lacks complete current observations; a durable retry is scheduled even when a prior annual anchor supports provisional values."});}
+                var previous=(await SqlStore.Query<ValuationSnapshot>(c,"SELECT * FROM ticker_peer_valuation WHERE stock_ticker_id=@id AND period_end_date<@ended AND model_version=@version ORDER BY period_end_date DESC LIMIT 1",null,("@id",ticker.StockTickerId),("@ended",report.PeriodEndDate),("@version",result.Snapshot.ModelVersion))).FirstOrDefault();
+                if(previous?.MidpointValue>0&&result.Snapshot.MidpointValue.HasValue&&Math.Abs(result.Snapshot.MidpointValue.Value/previous.MidpointValue.Value-1)>.5)
+                    result.Issues.Add(new(){ReportId=report.ReportId,IssueKey="material_valuation_change",Description=$"Default value changed by more than 50% versus report {previous.ReportId}. Review source observations, ownership and assumptions before using this result."});
                 var store=new ValuationStore(c);await store.Decorate(result,model,peerInputs);
                 await using var tx=(MySqlTransaction)await c.BeginTransactionAsync();
                 await store.Save(result,tx);
@@ -87,20 +87,5 @@ public sealed class ValuationProcessor
             return count;
         }
         finally{using var release=new MySqlCommand("SELECT RELEASE_LOCK(CONCAT(DATABASE(),':valuation-v4'))",c);await release.ExecuteScalarAsync();}
-    }
-    public static async Task PrepareComparisonPeers(FinancialRepository repo,TickerIdentity ticker,FinancialReport report,ModelDefinition model,RuntimeConfiguration config,DateTime basis,List<ValuationCalculation> results,ValuationCalculation focus)
-    {
-        if(focus.Ratios.All(r=>r.Value is null)||ComparisonPeerSelector.Select(focus,results).Count>=3)return;
-        var seen=results.Select(p=>p.Snapshot.StockTickerId).ToHashSet();
-        foreach(var peer in await repo.ComparisonCandidates(ticker.StockTickerId))
-        {
-            if(!seen.Add(peer.StockTickerId))continue;
-            var pr=(await repo.Reports(peer.StockTickerId)).Where(r=>r.FiledDate<=report.FiledDate&&r.PeriodEndDate<=report.PeriodEndDate&&(report.PeriodEndDate-r.PeriodEndDate).TotalDays<=460)
-                .OrderByDescending(r=>r.PeriodEndDate).ThenByDescending(r=>r.FiledDate).ThenByDescending(r=>r.ReportId).FirstOrDefault();
-            if(pr is null)continue;
-            var px=await repo.Inputs(peer,pr,model,config,peer.TerminalEventDate??basis);
-            results.Add(new ValuationEngine().Calculate(peer,pr,px,model,[],peer.TerminalEventDate??basis));
-            if(ComparisonPeerSelector.Select(focus,results).Count>=3)break;
-        }
     }
 }
