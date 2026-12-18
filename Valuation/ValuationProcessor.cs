@@ -13,7 +13,7 @@ public sealed class ValuationProcessor
         try
         {
             var repo=new FinancialRepository(c);var config=await repo.Configuration();
-            var definitions=new StringBuilder("single-main-peer-cohort-v4.9.0-r3|");
+            var definitions=new StringBuilder("conservative-calculation-and-read-policy-v4.9.3|");
             void Add<T>(IEnumerable<T> rows){foreach(var row in rows)foreach(var p in typeof(T).GetProperties().OrderBy(p=>p.Name))definitions.Append(p.Name).Append('=').Append(Convert.ToString(p.GetValue(row),CultureInfo.InvariantCulture)).Append('\u001f');}
             definitions.Append(config.Treasury20y.ToString("R",CultureInfo.InvariantCulture)).Append('|').Append(config.RiskPremium.ToString("R",CultureInfo.InvariantCulture));
             definitions.Append(config.FxEnabled).Append(config.FxMaximumGapDays);
